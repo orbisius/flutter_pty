@@ -13,11 +13,19 @@
 // Exits non-zero and says which expectation failed, so it is usable as a gate.
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#ifdef __APPLE__
+#include <mach/mach.h>
+#else
+#include <dirent.h>
+#include <sys/syscall.h>
+#endif
 
 #include "flutter_pty.h"
 #include "dart_api_dl.h"
@@ -33,6 +41,10 @@
 
 // What a shell reports for a command it could not run.
 #define TEST_NOT_RUN_EXIT_CODE 127
+
+// Rounds of one signal to each of the pane's threads, so the reader and the exit
+// watcher are each hit while they wait.
+#define TEST_SIGNAL_ROUNDS 50
 
 #define TEST_ESCAPED_MARKER_FILE "/tmp/pty_pane_handles_escaped"
 
@@ -65,6 +77,59 @@ static bool count_output(Dart_Port_DL port, Dart_CObject *message)
     }
 
     return true;
+}
+
+// Installed without SA_RESTART, so a wait it interrupts returns EINTR.
+static void ignore_signal(int signalNumber)
+{
+}
+
+// Thread by thread, because a signal sent to the process lands on whichever thread
+// the kernel picks, often the same one every time.
+static void signal_other_threads(int signalNumber)
+{
+#ifdef __APPLE__
+    thread_act_array_t threads;
+    mach_msg_type_number_t threadCount;
+
+    if (task_threads(mach_task_self(), &threads, &threadCount) != KERN_SUCCESS)
+    {
+        return;
+    }
+
+    for (mach_msg_type_number_t i = 0; i < threadCount; i++)
+    {
+        pthread_t thread = pthread_from_mach_thread_np(threads[i]);
+
+        if (thread != NULL && !pthread_equal(thread, pthread_self()))
+        {
+            pthread_kill(thread, signalNumber);
+        }
+
+        mach_port_deallocate(mach_task_self(), threads[i]);
+    }
+
+    vm_deallocate(mach_task_self(), (vm_address_t)threads, threadCount * sizeof(thread_act_t));
+#else
+    DIR *taskDir = opendir("/proc/self/task");
+    long ownThreadId = syscall(SYS_gettid);
+    struct dirent *entry;
+
+    while (taskDir != NULL && (entry = readdir(taskDir)) != NULL)
+    {
+        long threadId = atol(entry->d_name);
+
+        if (threadId > 0 && threadId != ownThreadId)
+        {
+            syscall(SYS_tgkill, getpid(), threadId, signalNumber);
+        }
+    }
+
+    if (taskDir != NULL)
+    {
+        closedir(taskDir);
+    }
+#endif
 }
 
 static int count_open_files(void)
@@ -341,6 +406,45 @@ int main(void)
     }
 
     kill(pty_getpid(paneA), SIGKILL);
+
+    // A signal the app handles without SA_RESTART interrupts the pane's waits. The
+    // pane must go on: no end of its output, no exit reported for a running child.
+    PtyHandle *signaledPane = open_pane("sh", "stty -echo raw; while :; do printf x; sleep 0.02; done", false);
+
+    struct sigaction interruptingAction;
+
+    memset(&interruptingAction, 0, sizeof(interruptingAction));
+    interruptingAction.sa_handler = ignore_signal;
+    sigaction(SIGUSR1, &interruptingAction, NULL);
+
+    usleep(200 * 1000);
+    __atomic_store_n(&lastExitCode, -1, __ATOMIC_SEQ_CST);
+
+    for (int i = 0; i < TEST_SIGNAL_ROUNDS; i++)
+    {
+        signal_other_threads(SIGUSR1);
+        usleep(2 * 1000);
+    }
+
+    long long bytesAfterSignals = __atomic_load_n(&receivedByteCount, __ATOMIC_SEQ_CST);
+
+    usleep(300 * 1000);
+
+    long long bytesLater = __atomic_load_n(&receivedByteCount, __ATOMIC_SEQ_CST);
+    bool isSignaledChildAlive = kill(pty_getpid(signaledPane), 0) == 0;
+    long long exitCodeAfterSignals = __atomic_load_n(&lastExitCode, __ATOMIC_SEQ_CST);
+
+    printf("after %d rounds of signals: child alive: %s, output still arriving: %s, exit reported: %lld\n",
+           TEST_SIGNAL_ROUNDS, isSignaledChildAlive ? "yes" : "no", bytesLater > bytesAfterSignals ? "yes" : "no",
+           exitCodeAfterSignals);
+
+    if (!isSignaledChildAlive || bytesLater <= bytesAfterSignals || exitCodeAfterSignals != -1)
+    {
+        printf("FAIL: a signal that interrupted the pane's waits ended the pane\n");
+        failures++;
+    }
+
+    kill(pty_getpid(signaledPane), SIGKILL);
 
     if (failures == 0)
     {

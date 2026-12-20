@@ -201,6 +201,10 @@ class Pty {
   /// Leave it false for ordinary input — a terminal should not reshape a
   /// program's tty for a keystroke. Windows has no line discipline and ignores it.
   void write(Uint8List data, {bool bypassLineDiscipline = false}) {
+    if (data.isEmpty) {
+      return;
+    }
+
     final buf = malloc<Int8>(data.length);
     buf.asTypedList(data.length).setAll(0, data);
 

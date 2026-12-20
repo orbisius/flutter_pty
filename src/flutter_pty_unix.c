@@ -486,15 +486,20 @@ static void *read_loop(void *arg)
             // the chunk, so at most PTY_READ_CREDITS reads can be in flight.
             pty_credits_wait(&options->handle->read_credits);
         }
-        ssize_t n = read(options->handle->ptm, buffer, sizeof(buffer));
 
-        if (n < 0)
+        ssize_t n;
+
+        // A signal the app handles without SA_RESTART interrupts the read. That is
+        // not the end of the pane, and taking it as one would close the terminal
+        // under a running shell. Retried here, not at the top of the loop, which
+        // would spend a second credit on one read.
+        do
         {
-            // TODO: handle error
-            break;
-        }
+            n = read(options->handle->ptm, buffer, sizeof(buffer));
+        } while (n < 0 && errno == EINTR);
 
-        if (n == 0)
+        // 0, or EIO on Linux, once the pane's end of the terminal has closed.
+        if (n <= 0)
         {
             break;
         }
@@ -554,8 +559,14 @@ static void *wait_exit_thread(void *arg)
     WaitExitOptions *options = (WaitExitOptions *)arg;
 
     int status;
+    pid_t waitResult;
 
-    waitpid(options->handle->pid, &status, 0);
+    // Interrupted by a signal, the wait has not seen the child exit, and `status`
+    // holds nothing: reporting it would end a pane whose shell still runs.
+    do
+    {
+        waitResult = waitpid(options->handle->pid, &status, 0);
+    } while (waitResult < 0 && errno == EINTR);
 
     if (options->handle->ackRead)
     {
@@ -658,7 +669,7 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
             set_environment(options->environment);
         }
 
-        if (options->working_directory != NULL && strlen(options->working_directory) > 0)
+        if (options->working_directory != NULL && options->working_directory[0] != '\0')
         {
             chdir(options->working_directory);
         }
@@ -742,6 +753,15 @@ FFI_PLUGIN_EXPORT void pty_write(PtyHandle *handle, PtyWriteOptions *options)
         inlineChunk.next = NULL;
 
         write_chunk(handle->ptm, &inlineChunk);
+
+        return;
+    }
+
+    // Before the copy, and needing no lock: a write larger than the whole queue can
+    // never be queued, so copying it would only be thrown away.
+    if ((size_t)length > PTY_WRITE_QUEUE_MAX_BYTES)
+    {
+        fprintf(stderr, "flutter_pty: a write of %d bytes is larger than the write queue, dropped\n", length);
 
         return;
     }

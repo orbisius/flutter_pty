@@ -673,6 +673,15 @@ FFI_PLUGIN_EXPORT void pty_write(PtyHandle *handle, PtyWriteOptions *options)
         return;
     }
 
+    // Before the copy, and needing no lock: a write larger than the whole queue can
+    // never be queued, so copying it would only be thrown away.
+    if ((size_t)length > PTY_WRITE_QUEUE_MAX_BYTES)
+    {
+        fprintf(stderr, "flutter_pty: a write of %d bytes is larger than the write queue, dropped\n", length);
+
+        return;
+    }
+
     // COPIED because the caller frees its buffer as soon as this returns, while
     // the writer thread reads it later.
     char *bytes = (char *)malloc((size_t)length);
