@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include "flutter_pty.h"
+#include "dart_api_dl.h"
 
 // The size that failed by hand: a 7 MB crash log pasted into `cat > file`.
 #define TEST_PAYLOAD_BYTES 7337871
@@ -58,8 +59,24 @@ static long file_size(const char *file)
     return (long)info.st_size;
 }
 
+// `head` exits once it has its byte count, and its exit is posted to Dart while
+// the test still runs: without these the post calls an empty function pointer and
+// the test crashes before it reports.
+static bool post_integer_nowhere(Dart_Port_DL port, int64_t message)
+{
+    return true;
+}
+
+static bool post_object_nowhere(Dart_Port_DL port, Dart_CObject *message)
+{
+    return true;
+}
+
 int main(void)
 {
+    Dart_PostInteger_DL = post_integer_nowhere;
+    Dart_PostCObject_DL = post_object_nowhere;
+
     unlink(TEST_OUTPUT_FILE);
 
     char childCommand[512];

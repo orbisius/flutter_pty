@@ -14,17 +14,22 @@ pid_t pty_forkpty(
     const struct termios *termp,
     const struct winsize *winp)
 {
-    int ptm = open("/dev/ptmx", O_RDWR | O_NOCTTY);
+    // Both ends are close-on-exec FROM THE OPEN: a fork in between, such as a git
+    // the app starts, and every later pane's shell would otherwise inherit this
+    // terminal, keep it alive after its pane ended, and be able to read what is
+    // typed into it. The child's copies on 0, 1 and 2 come from dup2, which does not
+    // copy the flag, so the child keeps those through its exec.
+    int ptm = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC);
 
     if (ptm < 0)
     {
         return -1;
     }
 
-    fcntl(ptm, F_SETFD, FD_CLOEXEC);
-
     if (grantpt(ptm) || unlockpt(ptm))
     {
+        close(ptm);
+
         return -1;
     }
 
@@ -32,12 +37,16 @@ pid_t pty_forkpty(
 
     if ((devname = ptsname(ptm)) == NULL)
     {
+        close(ptm);
+
         return -1;
     }
 
-    int pts = open(devname, O_RDWR | O_NOCTTY);
+    int pts = open(devname, O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (pts < 0)
     {
+        close(ptm);
+
         return -1;
     }
 
@@ -55,6 +64,9 @@ pid_t pty_forkpty(
 
     if (pid < 0)
     {
+        close(pts);
+        close(ptm);
+
         return -1;
     }
 
@@ -72,13 +84,28 @@ pid_t pty_forkpty(
         {
             close(pts);
         }
+        else
+        {
+            // An app started without a stdin or stdout gets this end on 0, 1 or 2,
+            // where the dup2 onto itself keeps the close-on-exec flag: the exec
+            // would take the child's terminal away.
+            fcntl(pts, F_SETFD, 0);
+        }
     }
     else
     {
         *master = ptm;
+
+        // The child has its own copies. Kept open here, this end would never let
+        // the master see the child go: the reader would wait forever, and the
+        // file would stay open until the app quits.
         if (slave)
         {
             *slave = pts;
+        }
+        else
+        {
+            close(pts);
         }
     }
 

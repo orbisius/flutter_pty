@@ -56,6 +56,8 @@ typedef struct PtyCredits
 
     unsigned int count;
 
+    bool isUnlimited;
+
 } PtyCredits;
 
 // Returns 0 on success, or the failing pthread error code — the CALLER MUST
@@ -79,6 +81,7 @@ static int pty_credits_init(PtyCredits *credits, unsigned int initial)
     }
 
     credits->count = initial;
+    credits->isUnlimited = false;
 
     return 0;
 }
@@ -91,12 +94,29 @@ static void pty_credits_wait(PtyCredits *credits)
 {
     pthread_mutex_lock(&credits->mutex);
 
-    while (credits->count == 0)
+    while (credits->count == 0 && !credits->isUnlimited)
     {
         pthread_cond_wait(&credits->available, &credits->mutex);
     }
 
-    credits->count--;
+    if (credits->count > 0)
+    {
+        credits->count--;
+    }
+
+    pthread_mutex_unlock(&credits->mutex);
+}
+
+// Lets every later wait through at once. Once the child is gone the app stops
+// acknowledging, and a reader left waiting for a credit would never read to the
+// end, so the pty would never be closed.
+static void pty_credits_make_unlimited(PtyCredits *credits)
+{
+    pthread_mutex_lock(&credits->mutex);
+
+    credits->isUnlimited = true;
+
+    pthread_cond_broadcast(&credits->available);
 
     pthread_mutex_unlock(&credits->mutex);
 }
@@ -322,6 +342,14 @@ static void *write_loop(void *arg)
         // reader goes away.
         if (queue->head == NULL)
         {
+            // The reader has seen the child go and nothing is left to write, so
+            // this thread is the last to use the pty. Closed under the lock that
+            // `pty_resize` takes, so a late resize never reaches the next file
+            // that gets this number.
+            close(queue->fd);
+
+            queue->fd = -1;
+
             pthread_mutex_unlock(&queue->mutex);
 
             break;
@@ -477,10 +505,20 @@ static void *read_loop(void *arg)
         result.value.as_typed_data.length = n;
         result.value.as_typed_data.values = (uint8_t *)buffer;
 
-        Dart_PostCObject_DL(options->port, &result);
+        bool isPosted = Dart_PostCObject_DL(options->port, &result);
+
+        // The app has stopped listening, so no acknowledgement will come again. The
+        // reader drains to the end without them: on macOS a program cannot finish
+        // exiting, not even on SIGKILL, while its terminal holds output nobody reads.
+        if (!isPosted && options->handle->ackRead)
+        {
+            pty_credits_make_unlimited(&options->handle->read_credits);
+        }
     }
 
     pty_write_queue_close(&options->handle->write_queue);
+
+    free(options);
 
     return NULL;
 }
@@ -493,14 +531,19 @@ static void start_read_thread(PtyHandle *handle, Dart_Port port)
 
     options->port = port;
 
-    pthread_t _thread;
+    pthread_t thread;
 
-    pthread_create(&_thread, NULL, &read_loop, options);
+    // Detached, because nothing joins it: a joinable thread keeps its stack after
+    // it ends, one per pane for as long as the app runs.
+    if (pthread_create(&thread, NULL, &read_loop, options) == 0)
+    {
+        pthread_detach(thread);
+    }
 }
 
 typedef struct WaitExitOptions
 {
-    int pid;
+    PtyHandle *handle;
 
     Dart_Port port;
 
@@ -512,7 +555,12 @@ static void *wait_exit_thread(void *arg)
 
     int status;
 
-    waitpid(options->pid, &status, 0);
+    waitpid(options->handle->pid, &status, 0);
+
+    if (options->handle->ackRead)
+    {
+        pty_credits_make_unlimited(&options->handle->read_credits);
+    }
 
     if (WIFEXITED(status))
     {
@@ -523,20 +571,26 @@ static void *wait_exit_thread(void *arg)
         Dart_PostInteger_DL(options->port, -WTERMSIG(status));
     }
 
+    free(options);
+
     return NULL;
 }
 
-static void start_wait_exit_thread(int pid, Dart_Port port)
+static void start_wait_exit_thread(PtyHandle *handle, Dart_Port port)
 {
     WaitExitOptions *options = malloc(sizeof(WaitExitOptions));
 
-    options->pid = pid;
+    options->handle = handle;
 
     options->port = port;
 
-    pthread_t _thread;
+    pthread_t thread;
 
-    pthread_create(&_thread, NULL, &wait_exit_thread, options);
+    // Detached for the same reason as the reader.
+    if (pthread_create(&thread, NULL, &wait_exit_thread, options) == 0)
+    {
+        pthread_detach(thread);
+    }
 }
 
 // Applies `environment` to the child, ADDING to what it inherited.
@@ -615,6 +669,11 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
         {
             perror("execvp");
         }
+
+        // Returning would run the rest of this function, and then the app's own
+        // code, in the child: a second copy of the app behind the pane. 127 is
+        // what a shell reports for a command it could not run.
+        _exit(127);
     }
 
     PtyHandle *handle = (PtyHandle *)malloc(sizeof(PtyHandle));
@@ -647,7 +706,7 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
 
     start_read_thread(handle, options->stdout_port);
 
-    start_wait_exit_thread(pid, options->exit_port);
+    start_wait_exit_thread(handle, options->exit_port);
 
     return handle;
 }
@@ -670,7 +729,9 @@ FFI_PLUGIN_EXPORT void pty_write(PtyHandle *handle, PtyWriteOptions *options)
 
     // No queue means the setup failed and said so at create time. Writing inline
     // keeps the terminal usable — it can block the caller, which is the old
-    // behavior, and that beats dropping what the user typed.
+    // behavior, and that beats dropping what the user typed. Without the queue's
+    // lock the pty is never closed: a close racing this write could send it to
+    // another file that got the same number.
     if (!handle->write_queue.running)
     {
         PtyWriteChunk inlineChunk;
@@ -776,7 +837,24 @@ FFI_PLUGIN_EXPORT int pty_resize(PtyHandle *handle, int rows, int cols)
     ws.ws_row = rows;
     ws.ws_col = cols;
 
-    return ioctl(handle->ptm, TIOCSWINSZ, &ws);
+    if (!handle->write_queue.running)
+    {
+        return ioctl(handle->ptm, TIOCSWINSZ, &ws);
+    }
+
+    // The writer closes the pty under this lock once its pane has ended (-1).
+    pthread_mutex_lock(&handle->write_queue.mutex);
+
+    int result = -1;
+
+    if (handle->write_queue.fd >= 0)
+    {
+        result = ioctl(handle->write_queue.fd, TIOCSWINSZ, &ws);
+    }
+
+    pthread_mutex_unlock(&handle->write_queue.mutex);
+
+    return result;
 }
 
 FFI_PLUGIN_EXPORT int pty_getpid(PtyHandle *handle)
