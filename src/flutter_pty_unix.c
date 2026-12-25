@@ -504,10 +504,49 @@ static void *read_loop(void *arg)
             break;
         }
 
+        size_t filled = (size_t)n;
+
+        // A macOS pty hands over at most 1 KB per read, however large the buffer, while
+        // more output waits behind it, and every message costs the app a fixed amount of
+        // work. So what is already waiting joins this message, up to the full buffer. A
+        // poll with no timeout never waits, so a keystroke's echo, with nothing behind it,
+        // still goes out at once.
+        while (filled < sizeof(buffer))
+        {
+            struct pollfd waiting = {
+                .fd = options->handle->ptm,
+                .events = POLLIN,
+                .revents = 0,
+            };
+
+            int pollResult = poll(&waiting, 1, 0);
+
+            if (pollResult <= 0 || !(waiting.revents & POLLIN))
+            {
+                break;
+            }
+
+            ssize_t more;
+
+            do
+            {
+                more = read(options->handle->ptm, buffer + filled, sizeof(buffer) - filled);
+            } while (more < 0 && errno == EINTR);
+
+            // The end of the pane is left to the read at the top of the loop, so what
+            // was gathered is still posted first.
+            if (more <= 0)
+            {
+                break;
+            }
+
+            filled += (size_t)more;
+        }
+
         Dart_CObject result;
         result.type = Dart_CObject_kTypedData;
         result.value.as_typed_data.type = Dart_TypedData_kUint8;
-        result.value.as_typed_data.length = n;
+        result.value.as_typed_data.length = filled;
         result.value.as_typed_data.values = (uint8_t *)buffer;
 
         bool isPosted = Dart_PostCObject_DL(options->port, &result);
