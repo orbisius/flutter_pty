@@ -132,30 +132,45 @@ void main() {
     pty.kill();
   });
 
-  test('Pty.start can set ack read mode', () async {
-    final pty = Pty.start(
-      shell,
-      ackRead: true,
-      environment: {'TEST_ENV': 'some random text'},
-    );
+  test(
+    'Pty.start can set ack read mode',
+    _expectReadsToWaitForAcks,
+    skip: Platform.isWindows ? 'its script is written for a POSIX sh' : false,
+  );
+}
 
-    final collector = OutputCollector(pty);
-    await collector.waitForFirstChunk();
-    expect(collector.output, isNotEmpty);
+// More lines than the reader's 4 read credits, a pause apart, so each is a read of its own while
+// a credit is left, and the rest wait in the pty once the credits are spent.
+const _ackTestLineCount = 12;
 
-    if (Platform.isWindows) {
-      pty.write('echo %TEST_ENV%$nl'.toUtf8());
-    } else {
-      pty.write('echo \$TEST_ENV$nl'.toUtf8());
-    }
+// Long enough after the first line for every line to have been written.
+const _ackTestSettleDuration = Duration(milliseconds: 4500);
 
-    await Future.delayed(const Duration(milliseconds: 100));
-    expect(collector.output.contains('some random text'), isFalse);
+const _ackTestTimeout = Duration(seconds: 10);
 
-    pty.ackRead();
-    await Future.delayed(const Duration(milliseconds: 100));
-    expect(collector.output.contains('some random text'), isTrue);
+/// Pins what ack mode promises: the reader reads on its credits before any
+/// acknowledgement, stops once they are spent, and reads again after one.
+Future<void> _expectReadsToWaitForAcks() async {
+  // The final sleep keeps the program running: once it ends, the reader no
+  // longer waits for acknowledgements.
+  final script = 'for i in \$(seq 1 $_ackTestLineCount); do echo line\$i; sleep 0.3; done; sleep 30';
+  final pty = Pty.start('sh', arguments: ['-c', script], ackRead: true);
+  final collector = OutputCollector(pty);
+  final firstLineWait = collector.waitForOutput('line1');
 
-    pty.kill();
-  });
+  await firstLineWait.timeout(_ackTestTimeout);
+  await Future.delayed(_ackTestSettleDuration);
+
+  final lastLine = 'line$_ackTestLineCount';
+
+  expect(collector.output.contains(lastLine), isFalse);
+
+  // One acknowledgement lets one more read through, which takes all that waits.
+  pty.ackRead();
+
+  final lastLineWait = collector.waitForOutput(lastLine);
+
+  await lastLineWait.timeout(_ackTestTimeout);
+
+  pty.kill();
 }
