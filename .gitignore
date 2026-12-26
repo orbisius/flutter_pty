@@ -29,3 +29,8 @@
 build/
 
 .vscode
+
+# Swift Package Manager
+.build/
+.swiftpm/
+!.gitkeep

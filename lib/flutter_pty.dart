@@ -9,9 +9,26 @@ import 'package:flutter_pty/src/flutter_pty_bindings_generated.dart';
 
 const _libName = 'flutter_pty';
 
+// A Swift Package Manager build names the library after the package's product,
+// which is spelled with a dash.
+const _swiftPackageLibName = 'flutter-pty';
+
 final DynamicLibrary _dylib = () {
   if (Platform.isMacOS || Platform.isIOS) {
-    return DynamicLibrary.open('$_libName.framework/$_libName');
+    // The CocoaPods name first: iOS and every build without Swift Package
+    // Manager have only that one, so they open it at the first try.
+    try {
+      final cocoaPodsLibrary =
+          DynamicLibrary.open('$_libName.framework/$_libName');
+
+      return cocoaPodsLibrary;
+    } on ArgumentError {
+      final swiftPackageLibrary = DynamicLibrary.open(
+        '$_swiftPackageLibName.framework/$_swiftPackageLibName',
+      );
+
+      return swiftPackageLibrary;
+    }
   }
   if (Platform.isAndroid || Platform.isLinux) {
     return DynamicLibrary.open('lib$_libName.so');

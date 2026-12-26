@@ -13,12 +13,11 @@ A new Flutter FFI plugin project.
   s.license          = { :file => '../LICENSE' }
   s.author           = { 'Your Company' => 'email@example.com' }
 
-  # This will ensure the source files in Classes/ are included in the native
-  # builds of apps using this FFI plugin. Podspec does not support relative
-  # paths, so Classes contains a forwarder C file that relatively imports
-  # `../src/*` so that the C sources can be shared among all target platforms.
+  # The Swift package's sources, so CocoaPods and Swift Package Manager build
+  # the same file. Podspec does not support relative paths, which is why the C
+  # sources every platform shares, in ../src, are reached through that file.
   s.source           = { :path => '.' }
-  s.source_files     = 'Classes/**/*'
+  s.source_files     = 'flutter_pty/Sources/flutter_pty/**/*'
   s.dependency 'FlutterMacOS'
 
   s.platform = :osx, '10.11'
