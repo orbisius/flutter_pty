@@ -22,12 +22,22 @@ final DynamicLibrary _dylib = () {
           DynamicLibrary.open('$_libName.framework/$_libName');
 
       return cocoaPodsLibrary;
-    } on ArgumentError {
-      final swiftPackageLibrary = DynamicLibrary.open(
-        '$_swiftPackageLibName.framework/$_swiftPackageLibName',
-      );
+    } on ArgumentError catch (cocoaPodsError) {
+      try {
+        final swiftPackageLibrary = DynamicLibrary.open(
+          '$_swiftPackageLibName.framework/$_swiftPackageLibName',
+        );
 
-      return swiftPackageLibrary;
+        return swiftPackageLibrary;
+      } on ArgumentError catch (swiftPackageError) {
+        // Both attempts, so a build that has neither says what it looked for
+        // under each name, not only under the last one tried.
+        final bothFailedError = ArgumentError(
+          '${cocoaPodsError.message}; ${swiftPackageError.message}',
+        );
+
+        throw bothFailedError;
+      }
     }
   }
   if (Platform.isAndroid || Platform.isLinux) {
