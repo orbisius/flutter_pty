@@ -190,7 +190,9 @@ class Pty {
   /// where the absolute value of the exit code is the signal
   /// number. For example, if a process crashes due to a segmentation
   /// violation the exit code will be -11, as the signal SIGSEGV has the
-  /// number 11.
+  /// number 11. The value -256 means that the process has ended and its
+  /// exit code is not known: something else in the app collected it first,
+  /// as Dart does on Linux while a `dart:io` process runs.
   ///
   /// On Windows a process can report any 32-bit value as an exit
   /// code. When returning the exit code this exit code is turned into

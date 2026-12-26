@@ -40,6 +40,10 @@ extern char **environ;
 // flood queueing thousands of messages ahead of the user's next keystroke.
 #define PTY_READ_CREDITS 4
 
+// Reported for a program that ended with an exit code nobody can tell any more.
+// No program can give it: its own codes are 0 to 255, a signal's -255 to -1.
+#define PTY_EXIT_CODE_UNKNOWN -256
+
 // The counting semaphore, built on a mutex + condition variable.
 //
 // NOT sem_t: unnamed POSIX semaphores are not implemented on Darwin. sem_init
@@ -612,7 +616,13 @@ static void *wait_exit_thread(void *arg)
         pty_credits_make_unlimited(&options->handle->read_credits);
     }
 
-    if (WIFEXITED(status))
+    // The child has ended, and something else in the app collected it first, so
+    // `status` was never set. The app must still hear of the end.
+    if (waitResult < 0)
+    {
+        Dart_PostInteger_DL(options->port, PTY_EXIT_CODE_UNKNOWN);
+    }
+    else if (WIFEXITED(status))
     {
         Dart_PostInteger_DL(options->port, WEXITSTATUS(status));
     }
