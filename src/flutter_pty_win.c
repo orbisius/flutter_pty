@@ -64,17 +64,26 @@ typedef struct PtyWriteQueue
 // reads its fields — a forward declaration would not be enough.
 typedef struct PtyHandle
 {
-    PHANDLE inputWriteSide;
+    HANDLE inputWriteSide;
 
-    PHANDLE outputReadSide;
+    HANDLE outputReadSide;
 
+    // NULL once the console is closed. Read and changed under [consoleLock], so a
+    // resize never reaches a console that is gone.
     HPCON hPty;
+
+    CRITICAL_SECTION consoleLock;
 
     DWORD dwProcessId;
 
     BOOL ackRead;
 
+    // Never closed: Dart may acknowledge a read at any time, even after the exit.
     HANDLE hMutex;
+
+    // Set once acknowledgements stop coming, because the child exited or a read
+    // could not be posted to Dart: the reader then stops waiting on [hMutex].
+    volatile LONG isReadUnlimited;
 
     PtyWriteQueue write_queue;
 
@@ -84,146 +93,170 @@ typedef struct PtyHandle
 // definition further down.
 static void pty_write_queue_close(PtyWriteQueue *queue);
 
+// The UTF-8 text Dart passes, as the UTF-16 Windows takes: a byte-by-byte copy
+// garbles every character outside ASCII, a user's home folder included. [byteCount]
+// counts the terminating NULs to convert, or is -1 for one string. NULL when the
+// text can't be converted.
+static LPWSTR convert_to_wide(const char *text, int byteCount)
+{
+    int wideCount = MultiByteToWideChar(CP_UTF8, 0, text, byteCount, NULL, 0);
+
+    if (wideCount <= 0)
+    {
+        return NULL;
+    }
+
+    LPWSTR wideText = malloc((size_t)wideCount * sizeof(WCHAR));
+
+    if (wideText == NULL)
+    {
+        return NULL;
+    }
+
+    if (MultiByteToWideChar(CP_UTF8, 0, text, byteCount, wideText, wideCount) <= 0)
+    {
+        free(wideText);
+
+        return NULL;
+    }
+
+    return wideText;
+}
+
+// The command line: [arguments] joined by spaces. It already starts with the
+// program, as an argv does, so [executable] is used only when it is empty; adding
+// it in front named the program twice, and PowerShell then ran a PowerShell inside
+// itself. The program is quoted when its path has a space, or Windows would try
+// `C:\Program.exe` for `C:\Program Files\...` first. The other arguments arrive
+// quoted by the caller.
 static LPWSTR build_command(char *executable, char **arguments)
 {
-    int command_length = 0;
+    char *program = executable;
 
-    if (executable != NULL)
+    if (arguments != NULL && arguments[0] != NULL)
     {
-        command_length += (int)strlen(executable);
+        program = arguments[0];
     }
 
-    if (arguments != NULL)
+    if (program == NULL)
     {
-        int i = 0;
-
-        while (arguments[i] != NULL)
-        {
-            command_length += (int)strlen(arguments[i]) + 1;
-            i++;
-        }
+        return NULL;
     }
 
-    LPWSTR command = malloc((command_length + 1) * sizeof(WCHAR));
+    size_t programLength = strlen(program);
+    BOOL isQuoted = programLength > 0 && program[0] == '"';
+    BOOL needsQuotes = !isQuoted && strpbrk(program, " \t") != NULL;
 
-    if (command != NULL)
+    // The quotes and the NUL.
+    size_t byteCount = programLength + 3;
+
+    for (int i = 1; arguments != NULL && arguments[0] != NULL && arguments[i] != NULL; i++)
     {
-        int i = 0;
-
-        if (executable != NULL)
-        {
-            int j = 0;
-
-            while (executable[j] != 0)
-            {
-                command[i] = (WCHAR)executable[j];
-                i++;
-                j++;
-            }
-        }
-
-        if (arguments != NULL)
-        {
-            int j = 0;
-
-            while (arguments[j] != NULL)
-            {
-                command[i++] = ' ';
-
-                int k = 0;
-
-                while (arguments[j][k] != 0)
-                {
-                    command[i] = (WCHAR)arguments[j][k];
-                    i++;
-                    k++;
-                }
-
-                j++;
-            }
-        }
-
-        command[i] = 0;
+        byteCount += strlen(arguments[i]) + 1;
     }
 
-    return command;
+    char *command = malloc(byteCount);
+
+    if (command == NULL)
+    {
+        return NULL;
+    }
+
+    size_t offset = 0;
+
+    if (needsQuotes)
+    {
+        command[offset++] = '"';
+    }
+
+    memcpy(command + offset, program, programLength);
+    offset += programLength;
+
+    if (needsQuotes)
+    {
+        command[offset++] = '"';
+    }
+
+    for (int i = 1; arguments != NULL && arguments[0] != NULL && arguments[i] != NULL; i++)
+    {
+        size_t argumentLength = strlen(arguments[i]);
+
+        command[offset++] = ' ';
+        memcpy(command + offset, arguments[i], argumentLength);
+        offset += argumentLength;
+    }
+
+    command[offset] = '\0';
+
+    LPWSTR wideCommand = convert_to_wide(command, -1);
+
+    free(command);
+
+    return wideCommand;
 }
 
+// The environment block: each `NAME=value` ends in a NUL, and one more NUL ends the
+// block. Converted as one piece, separators included. NULL for no environment, so
+// the child inherits the app's.
 static LPWSTR build_environment(char **environment)
 {
-    LPWSTR environment_block = NULL;
-    int environment_block_length = 0;
-
-    if (environment != NULL)
+    if (environment == NULL)
     {
-        int i = 0;
-
-        while (environment[i] != NULL)
-        {
-            environment_block_length += (int)strlen(environment[i]) + 1;
-            i++;
-        }
+        return NULL;
     }
 
-    environment_block = malloc((environment_block_length + 1) * sizeof(WCHAR));
+    // The NUL that ends the block, plus the one an empty block needs before it.
+    size_t byteCount = 2;
 
-    if (environment_block != NULL)
+    for (int i = 0; environment[i] != NULL; i++)
     {
-        int i = 0;
-
-        if (environment != NULL)
-        {
-            int j = 0;
-
-            while (environment[j] != NULL)
-            {
-                int k = 0;
-
-                while (environment[j][k] != 0)
-                {
-                    environment_block[i] = (WCHAR)environment[j][k];
-                    i++;
-                    k++;
-                }
-
-                environment_block[i++] = 0;
-
-                j++;
-            }
-        }
-
-        environment_block[i] = 0;
+        byteCount += strlen(environment[i]) + 1;
     }
 
-    return environment_block;
+    char *block = malloc(byteCount);
+
+    if (block == NULL)
+    {
+        return NULL;
+    }
+
+    size_t offset = 0;
+
+    for (int i = 0; environment[i] != NULL; i++)
+    {
+        size_t entryLength = strlen(environment[i]);
+
+        memcpy(block + offset, environment[i], entryLength);
+        offset += entryLength;
+        block[offset++] = '\0';
+    }
+
+    // An empty block is two NULs; a full one gets its last NUL here.
+    if (offset == 0)
+    {
+        block[offset++] = '\0';
+    }
+
+    block[offset++] = '\0';
+
+    LPWSTR wideBlock = convert_to_wide(block, (int)offset);
+
+    free(block);
+
+    return wideBlock;
 }
 
+// NULL for no folder, so the child starts where the app is.
 static LPWSTR build_working_directory(char *working_directory)
 {
-    if (working_directory == NULL)
+    if (working_directory == NULL || working_directory[0] == '\0')
     {
         return NULL;
     }
 
-    int working_directory_length = (int)strlen(working_directory);
+    LPWSTR wideDirectory = convert_to_wide(working_directory, -1);
 
-    LPWSTR working_directory_block = malloc((working_directory_length + 1) * sizeof(WCHAR));
-
-    if (working_directory_block == NULL)
-    {
-        return NULL;
-    }
-
-    int i = 0;
-
-    while (working_directory[i] != 0)
-    {
-        working_directory_block[i] = (WCHAR)working_directory[i++];
-    }
-
-    working_directory_block[i] = 0;
-
-    return working_directory_block;
+    return wideDirectory;
 }
 
 // The HANDLE, not a copy of its fields: the loop needs the pipe, the read
@@ -252,6 +285,16 @@ typedef struct ReadLoopOptions
 // thousands of messages ahead of the user's next keystroke.
 #define PTY_READ_CREDITS 4
 
+// Lets the reader read on without acknowledgements, and wakes it if it is waiting
+// for one: nobody will send another.
+static void make_reads_unlimited(PtyHandle *handle)
+{
+    InterlockedExchange(&handle->isReadUnlimited, 1);
+
+    // Fails when every credit is already free, and then nobody is waiting.
+    ReleaseSemaphore(handle->hMutex, 1, NULL);
+}
+
 static DWORD WINAPI read_loop(LPVOID arg)
 {
     ReadLoopOptions *options = (ReadLoopOptions *)arg;
@@ -262,19 +305,15 @@ static DWORD WINAPI read_loop(LPVOID arg)
     {
         DWORD readlen = 0;
 
-        if (options->handle->ackRead)
+        if (options->handle->ackRead && !options->handle->isReadUnlimited)
         {
             WaitForSingleObject(options->handle->hMutex, INFINITE);
         }
 
-        BOOL ok = ReadFile((HANDLE)options->handle->outputReadSide, buffer, sizeof(buffer), &readlen, NULL);
+        BOOL ok = ReadFile(options->handle->outputReadSide, buffer, sizeof(buffer), &readlen, NULL);
 
-        if (!ok)
-        {
-            break;
-        }
-
-        if (readlen <= 0)
+        // Broken once the console is closed and its last output read.
+        if (!ok || readlen == 0)
         {
             break;
         }
@@ -285,10 +324,20 @@ static DWORD WINAPI read_loop(LPVOID arg)
         result.value.as_typed_data.length = readlen;
         result.value.as_typed_data.values = (uint8_t *)buffer;
 
-        Dart_PostCObject_DL(options->port, &result);
+        BOOL isPosted = Dart_PostCObject_DL(options->port, &result);
+
+        // The app has stopped listening, so no acknowledgement will come again.
+        if (!isPosted && options->handle->ackRead)
+        {
+            make_reads_unlimited(options->handle);
+        }
     }
 
+    CloseHandle(options->handle->outputReadSide);
+
     pty_write_queue_close(&options->handle->write_queue);
+
+    free(options);
 
     return 0;
 }
@@ -307,16 +356,47 @@ static void start_read_thread(PtyHandle *handle, Dart_Port port)
     if (thread == NULL)
     {
         free(options);
+
+        return;
+    }
+
+    // Nothing waits for the thread, and an open handle keeps it after it ends.
+    CloseHandle(thread);
+}
+
+// Closes the console once, and makes [pty_resize] find it gone. Closing it ends
+// the console host and, once its last output is read, the output pipe.
+static void close_console(PtyHandle *handle)
+{
+    EnterCriticalSection(&handle->consoleLock);
+
+    HPCON hPty = handle->hPty;
+
+    handle->hPty = NULL;
+
+    LeaveCriticalSection(&handle->consoleLock);
+
+    // Outside the lock: on older Windows 10 builds this waits until the console's
+    // last output has been read, and a resize must not wait for that.
+    if (hPty != NULL)
+    {
+        ClosePseudoConsole(hPty);
     }
 }
 
+// What the exit watcher releases once the process has exited.
 typedef struct WaitExitOptions
 {
-    HANDLE pid;
+    PtyHandle *handle;
+
+    HANDLE hProcess;
+
+    HANDLE hThread;
+
+    LPPROC_THREAD_ATTRIBUTE_LIST attributeList;
 
     Dart_Port port;
 
-    HANDLE hMutex;
 } WaitExitOptions;
 
 static DWORD WINAPI wait_exit_thread(LPVOID arg)
@@ -325,25 +405,46 @@ static DWORD WINAPI wait_exit_thread(LPVOID arg)
 
     DWORD exit_code = 0;
 
-    WaitForSingleObject(options->pid, INFINITE);
+    WaitForSingleObject(options->hProcess, INFINITE);
 
-    GetExitCodeProcess(options->pid, &exit_code);
+    GetExitCodeProcess(options->hProcess, &exit_code);
 
-    CloseHandle(options->pid);
-    CloseHandle(options->hMutex);
+    // Before the console is closed: it finishes only once its last output has been
+    // read, and Dart stops acknowledging reads once it hears of the exit.
+    if (options->handle->ackRead)
+    {
+        make_reads_unlimited(options->handle);
+    }
 
     Dart_PostInteger_DL(options->port, exit_code);
+
+    close_console(options->handle);
+
+    CloseHandle(options->hThread);
+    CloseHandle(options->hProcess);
+
+    DeleteProcThreadAttributeList(options->attributeList);
+    free(options->attributeList);
+
+    free(options);
 
     return 0;
 }
 
-static void start_wait_exit_thread(HANDLE pid, Dart_Port port, HANDLE mutex)
+static void start_wait_exit_thread(PtyHandle *handle, PROCESS_INFORMATION *processInfo, LPPROC_THREAD_ATTRIBUTE_LIST attributeList, Dart_Port port)
 {
     WaitExitOptions *options = malloc(sizeof(WaitExitOptions));
 
-    options->pid = pid;
+    if (options == NULL)
+    {
+        return;
+    }
+
+    options->handle = handle;
+    options->hProcess = processInfo->hProcess;
+    options->hThread = processInfo->hThread;
+    options->attributeList = attributeList;
     options->port = port;
-    options->hMutex = mutex;
 
     DWORD thread_id;
 
@@ -352,7 +453,12 @@ static void start_wait_exit_thread(HANDLE pid, Dart_Port port, HANDLE mutex)
     if (thread == NULL)
     {
         free(options);
+
+        return;
     }
+
+    // Nothing waits for the thread, and an open handle keeps it after it ends.
+    CloseHandle(thread);
 }
 
 // Writes every byte or reports how far it got.
@@ -405,6 +511,13 @@ static DWORD WINAPI write_loop(LPVOID arg)
         // still owed to the child.
         if (queue->head == NULL)
         {
+            // The reader has seen the end and nothing is left to write, so this
+            // thread is the last to use the pipe; `pty_write` sees [closed] under
+            // this lock and writes no more.
+            CloseHandle(queue->fileHandle);
+
+            queue->fileHandle = NULL;
+
             LeaveCriticalSection(&queue->lock);
 
             break;
@@ -502,6 +615,9 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
 
     if (!CreatePipe(&outputReadSide, &outputWriteSide, NULL, 0))
     {
+        CloseHandle(inputReadSide);
+        CloseHandle(inputWriteSide);
+
         error_message = "Failed to create output pipe";
         return NULL;
     }
@@ -515,13 +631,22 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
 
     HRESULT result = CreatePseudoConsole(size, inputReadSide, outputWriteSide, 0, &hPty);
 
+    // The console holds its own copies of its ends of the pipes. Kept open here,
+    // they would keep the output pipe from ever ending, so the reader would never
+    // learn that the pane is gone.
+    CloseHandle(inputReadSide);
+    CloseHandle(outputWriteSide);
+
     if (FAILED(result))
     {
+        CloseHandle(inputWriteSide);
+        CloseHandle(outputReadSide);
+
         error_message = "Failed to create pseudo console";
         return NULL;
     }
 
-    STARTUPINFOEX startupInfo;
+    STARTUPINFOEXW startupInfo;
 
     ZeroMemory(&startupInfo, sizeof(startupInfo));
     startupInfo.StartupInfo.cb = sizeof(startupInfo);
@@ -531,14 +656,20 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
     startupInfo.StartupInfo.hStdOutput = NULL;
     startupInfo.StartupInfo.hStdError = NULL;
 
-    SIZE_T bytesRequired;
+    SIZE_T bytesRequired = 0;
     InitializeProcThreadAttributeList(NULL, 1, 0, &bytesRequired);
-    startupInfo.lpAttributeList = (PPROC_THREAD_ATTRIBUTE_LIST)malloc(bytesRequired);
+    startupInfo.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(bytesRequired);
 
-    BOOL ok = InitializeProcThreadAttributeList(startupInfo.lpAttributeList, 1, 0, &bytesRequired);
+    BOOL ok = startupInfo.lpAttributeList != NULL &&
+              InitializeProcThreadAttributeList(startupInfo.lpAttributeList, 1, 0, &bytesRequired);
 
     if (!ok)
     {
+        free(startupInfo.lpAttributeList);
+        ClosePseudoConsole(hPty);
+        CloseHandle(inputWriteSide);
+        CloseHandle(outputReadSide);
+
         error_message = "Failed to initialize proc thread attribute list";
         return NULL;
     }
@@ -551,24 +682,27 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
                                    NULL,
                                    NULL);
 
-    if (!ok)
+    LPWSTR command = NULL;
+    LPWSTR environment_block = NULL;
+    LPWSTR working_directory = NULL;
+
+    if (ok)
     {
-        error_message = "Failed to update proc thread attribute list";
-        return NULL;
+        command = build_command(options->executable, options->arguments);
+        environment_block = build_environment(options->environment);
+        working_directory = build_working_directory(options->working_directory);
     }
 
-    LPWSTR command = build_command(options->executable, options->arguments);
-
-    LPWSTR environment_block = build_environment(options->environment);
-
-    LPWSTR working_directory = build_working_directory(options->working_directory);
+    // A text that could not be converted fails the pane: started without it, the
+    // child would inherit the app's environment, or the app's folder.
+    BOOL isEnvironmentReady = options->environment == NULL || environment_block != NULL;
+    BOOL isDirectoryReady = options->working_directory == NULL || options->working_directory[0] == '\0' || working_directory != NULL;
 
     PROCESS_INFORMATION processInfo;
     ZeroMemory(&processInfo, sizeof(processInfo));
 
-    Sleep(1000);
-
-    ok = CreateProcessW(NULL,
+    ok = ok && command != NULL && isEnvironmentReady && isDirectoryReady &&
+         CreateProcessW(NULL,
                         command,
                         NULL,
                         NULL,
@@ -579,32 +713,24 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
                         &startupInfo.StartupInfo,
                         &processInfo);
 
-    if (command != NULL)
-    {
-        free(command);
-    }
+    DWORD createError = GetLastError();
 
-    if (environment_block != NULL)
-    {
-        free(environment_block);
-    }
-
-    if (working_directory != NULL)
-    {
-        free(working_directory);
-    }
+    free(command);
+    free(environment_block);
+    free(working_directory);
 
     if (!ok)
     {
+        DeleteProcThreadAttributeList(startupInfo.lpAttributeList);
+        free(startupInfo.lpAttributeList);
+        ClosePseudoConsole(hPty);
+        CloseHandle(inputWriteSide);
+        CloseHandle(outputReadSide);
+
         error_message = "Failed to create process";
-        DWORD error = GetLastError();
-        printf("error no: %d\n", error);
+        fprintf(stderr, "flutter_pty: the process could not be started (%lu)\n", createError);
         return NULL;
     }
-
-    // free(startupInfo.lpAttributeList);
-
-    // CloseHandle(processInfo.hThread);
 
     HANDLE mutex = CreateSemaphore(
         NULL,               // default security attributes
@@ -619,6 +745,15 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
 
     if (pty == NULL)
     {
+        // Closing the console ends the process that was just started in it.
+        DeleteProcThreadAttributeList(startupInfo.lpAttributeList);
+        free(startupInfo.lpAttributeList);
+        ClosePseudoConsole(hPty);
+        CloseHandle(inputWriteSide);
+        CloseHandle(outputReadSide);
+        CloseHandle(processInfo.hThread);
+        CloseHandle(processInfo.hProcess);
+
         error_message = "Failed to allocate pty handle";
         return NULL;
     }
@@ -627,10 +762,16 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
     pty->outputReadSide = outputReadSide;
     pty->hPty = hPty;
     pty->dwProcessId = processInfo.dwProcessId;
-    pty->ackRead = options->ackRead;
     pty->hMutex = mutex;
+    pty->isReadUnlimited = 0;
 
-    if (!pty_write_queue_init(&pty->write_queue, (HANDLE)inputWriteSide))
+    InitializeCriticalSection(&pty->consoleLock);
+
+    // Reading UNBOUNDED beats not reading at all: without the semaphore the
+    // terminal keeps working, it only loses the flood bound.
+    pty->ackRead = options->ackRead && mutex != NULL;
+
+    if (!pty_write_queue_init(&pty->write_queue, inputWriteSide))
     {
         // Inline writes are what this replaced, so the terminal still works — it
         // just regains the old risk of blocking the caller. Said out loud rather
@@ -640,7 +781,7 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
 
     start_read_thread(pty, options->stdout_port);
 
-    start_wait_exit_thread(processInfo.hProcess, options->exit_port, mutex);
+    start_wait_exit_thread(pty, &processInfo, startupInfo.lpAttributeList, options->exit_port);
 
     return pty;
 }
@@ -668,7 +809,7 @@ FFI_PLUGIN_EXPORT void pty_write(PtyHandle *handle, PtyWriteOptions *options)
     // behavior, and that beats dropping what the user typed.
     if (!handle->write_queue.running)
     {
-        write_all((HANDLE)handle->inputWriteSide, buffer, (size_t)length);
+        write_all(handle->inputWriteSide, buffer, (size_t)length);
 
         return;
     }
@@ -769,7 +910,19 @@ FFI_PLUGIN_EXPORT int pty_resize(PtyHandle *handle, int rows, int cols)
     size.X = cols;
     size.Y = rows;
 
-    return ResizePseudoConsole(handle->hPty, size);
+    // The exit watcher closes the console under this lock, and leaves NULL.
+    EnterCriticalSection(&handle->consoleLock);
+
+    int result = -1;
+
+    if (handle->hPty != NULL)
+    {
+        result = ResizePseudoConsole(handle->hPty, size);
+    }
+
+    LeaveCriticalSection(&handle->consoleLock);
+
+    return result;
 }
 
 FFI_PLUGIN_EXPORT int pty_getpid(PtyHandle *handle)
